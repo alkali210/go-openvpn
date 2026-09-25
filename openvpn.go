@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/n0madic/go-openvpn/internal/control"
+	"github.com/n0madic/go-openvpn/internal/proto"
 	"github.com/n0madic/go-openvpn/internal/session"
 	"github.com/n0madic/go-openvpn/internal/trace"
 	"github.com/n0madic/go-openvpn/internal/transport"
@@ -1261,7 +1262,12 @@ func (c *Client) Unrecoverable() <-chan struct{} { return c.unrecoverable }
 // After AutoReconnect, the values reflect the latest session's reply.
 func (c *Client) PushedOptions() PushReply {
 	pr := c.session().PushReply()
+	return publicPushReply(pr)
+}
+
+func publicPushReply(pr proto.PushReply) PushReply {
 	return PushReply{
+		Raw:          pr.Raw,
 		LocalIP:      pr.LocalIP,
 		Netmask:      pr.Netmask,
 		Gateway:      pr.Gateway,

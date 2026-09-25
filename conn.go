@@ -17,6 +17,9 @@ import (
 
 // PushReply is the public-facing view of the server's PUSH_REPLY.
 type PushReply struct {
+	// Raw preserves the original PUSH_REPLY body, without prefix or NUL.
+	// Custom authorization options must not be recovered from log output.
+	Raw          string
 	LocalIP      netip.Addr
 	Netmask      netip.Addr
 	Gateway      netip.Addr
