@@ -64,6 +64,15 @@ Protocol references used for these corrections:
 - [OpenVPN 2.6.14 options string](https://github.com/OpenVPN/openvpn/blob/v2.6.14/src/openvpn/options.c)
 - [OpenVPN 2.6.14 peer info](https://github.com/OpenVPN/openvpn/blob/v2.6.14/src/openvpn/ssl.c)
 
+## Restored upstream test coverage
+
+The complete upstream tree also restores `test/auto_reconnect_test.go`, which
+was absent from the vendored snapshot. Its synthetic server uses TLS-EKM and
+now explicitly advertises `key-derivation tls-ekm` in PUSH, matching the
+existing patched session test peers. Both reconnect tests pass with this
+fixture correction; no production code was changed during migration.
+Docker integration tests remain opt-in via the `integration` build tag.
+
 ## Development and validation
 
 Commit changes and their regression tests on `patched`; consumers pin a

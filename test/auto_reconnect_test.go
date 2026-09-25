@@ -379,7 +379,8 @@ func runOneSession(
 	if _, err := control.ReadControlMessage(tlsConn); err != nil {
 		return err
 	}
-	pushReply := "PUSH_REPLY,ifconfig 10.8.0.6 255.255.255.0,topology subnet,peer-id 0,cipher AES-256-GCM,tun-mtu 1500,ping 10,ping-restart 60"
+	// This peer derives its data keys with ExportKeyingMaterial below.
+	pushReply := "PUSH_REPLY,key-derivation tls-ekm,ifconfig 10.8.0.6 255.255.255.0,topology subnet,peer-id 0,cipher AES-256-GCM,tun-mtu 1500,ping 10,ping-restart 60"
 	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
 		return err
 	}
