@@ -1,3 +1,6 @@
+> Fork notice: the `patched` branch contains SecureLink compatibility fixes based on
+> upstream `12597991e312`. See [PATCHES.md](PATCHES.md) for history, scope and tests.
+
 # go-openvpn
 
 Pure-Go OpenVPN 2.6+ client library. User-space, no CGo, no TUN — exposes a
