@@ -55,6 +55,19 @@ Production delta:
     Cancellation and deadlines tear down an incomplete control connection,
     including when the peer leaves a PUSH continuation unfinished.
 
+## Upstream backports
+
+- [`79137af`](https://github.com/n0madic/go-openvpn/commit/79137af):
+  bound the reliable control receive window by sequence number, handle
+  concurrent rekey and shutdown without restarting a healthy session, and
+  make the parser's quote and escape rules consistent. The fork retains its
+  existing application-owned reconnect and policy-revocation behavior.
+  Rekey cancellation also covers KEY_METHOD 2 and discards only the pending
+  layer. The scheduled interval advances only when a new data key is installed.
+- [`c2f86df`](https://github.com/n0madic/go-openvpn/commit/c2f86df):
+  offer opt-in inline-only parsing for provider profiles. It does not change
+  certificate verification, cipher negotiation, or plain-control policy.
+
 `raw_push_test.go` verifies that an unknown `app` option survives the internal
 parser, public conversion and reconnect callback dispatch. Additional tests
 cover plain-control golden bytes, opt-in validation, an in-memory TLS/AEAD ping,

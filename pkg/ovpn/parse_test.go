@@ -251,6 +251,9 @@ func TestTokenize(t *testing.T) {
 		{`arg 'a\b'`, []string{"arg", `a\b`}},
 		// Empty quoted string is a real, distinct argument.
 		{`push ""`, []string{"push", ""}},
+		{`path C:\Users\test\ca.crt`, []string{"path", `C:\Users\test\ca.crt`}},
+		{`path C:\test\`, []string{"path", `C:\test\`}},
+		{`arg a\#b`, []string{"arg", "a#b"}},
 	}
 	for _, tc := range tests {
 		got, err := tokenize(tc.in)
@@ -267,9 +270,6 @@ func TestTokenize(t *testing.T) {
 	}
 	if _, err := tokenize(`bad 'unterminated`); err == nil {
 		t.Error("expected error on unterminated single quote")
-	}
-	if _, err := tokenize(`trailing\`); err == nil {
-		t.Error("expected error on trailing backslash escape")
 	}
 }
 
@@ -329,10 +329,72 @@ func TestStripComment(t *testing.T) {
 		{`name "has # inside"`, `name "has # inside"`},
 		{"# pure comment", ""},
 		{"", ""},
+		{`arg 'a;#b' ; comment`, `arg 'a;#b' `},
+		{`arg 'a"b' # comment`, `arg 'a"b' `},
+		{`arg "a\"b#c"`, `arg "a\"b#c"`},
+		{`arg a\#b # comment`, `arg a\#b `},
 	} {
 		if got := stripComment(tc.in); got != tc.want {
 			t.Errorf("stripComment(%q)=%q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestInlineOnlyRejectsExternalReferences(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const filename = "profile-file.txt"
+	writeFile(t, dir, filename, "synthetic-user\nsynthetic-password\n")
+	for _, directive := range []string{"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "auth-user-pass"} {
+		t.Run(directive, func(t *testing.T) {
+			for _, name := range []string{filename, filepath.ToSlash(filepath.Join(dir, filename))} {
+				src := directive + ` "` + name + `"`
+				_, err := Parse(strings.NewReader(src), &ParseOptions{BaseDir: dir, InlineOnly: true})
+				if err == nil || !strings.Contains(err.Error(), "external file references are disabled") {
+					t.Errorf("%s: got %v, want inline-only rejection", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestInlineOnlyAllowsXMUProfile(t *testing.T) {
+	t.Parallel()
+	src := `client
+dev tun
+proto tcp-client
+remote 192.0.2.1 10000
+remote-cert-tls server
+cipher AES-256-CBC
+data-ciphers AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305
+auth-user-pass
+push-peer-info
+ignore-unknown-option app ctrl
+setenv UV_CODE synthetic-code
+<ca>
+` + caInline() + `</ca>
+`
+	parsed, err := Parse(strings.NewReader(src), &ParseOptions{
+		InlineOnly:            true,
+		AllowPlainControl:     true,
+		AllowNoServerIdentity: true,
+		Username:              "synthetic-user",
+		Password:              "synthetic-password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := parsed.Config
+	if cfg.Network != "tcp" || cfg.RemoteAddr != "192.0.2.1:10000" ||
+		cfg.TLSConfig.RootCAs == nil || !cfg.AllowPlainControl {
+		t.Fatal("inline-only lost the XMU endpoint, CA, or plain-control settings")
+	}
+	if !slicesEqual(cfg.Ciphers, []string{"AES-128-GCM", "AES-256-GCM", "CHACHA20-POLY1305"}) {
+		t.Errorf("unexpected configured ciphers: %v", cfg.Ciphers)
+	}
+	if cfg.Username != "synthetic-user" || cfg.Password != "synthetic-password" ||
+		cfg.PeerInfoExtra["UV_CODE"] != "synthetic-code" {
+		t.Error("inline-only lost caller credentials or peer-info")
 	}
 }
 

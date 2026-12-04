@@ -117,6 +117,12 @@ with the library's policy — `comp-lzo`, `compress lz4`, `dev tap`, non-AEAD
 tolerated (dropped — AEAD is negotiated via NCP) and comfort directives
 (`persist-key`, `nobind`, …) are accepted as no-ops.
 
+When parsing a provider-supplied profile, set `ParseOptions.InlineOnly` to
+reject directives that read local files, including `auth-user-pass FILE`.
+Inline certificate and key blocks, and credentials passed in `ParseOptions`,
+continue to work. File references remain available by default for trusted
+profiles.
+
 ### Userspace TCP/IP via gVisor netstack
 
 `pkg/netstack/` exposes the tunnel `net.Conn` as a userspace gVisor TCP/IP

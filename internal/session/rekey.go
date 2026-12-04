@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/n0madic/go-openvpn/internal/control"
@@ -27,75 +26,29 @@ var ErrRekeyRequired = errors.New("session: rekey required")
 // running.
 var ErrRekeyInProgress = errors.New("session: rekey already in progress")
 
-// rekeyState tracks the conditions under which a rekey must fire.
-type rekeyState struct {
-	startTime time.Time
-	reneg     time.Duration // 0 disables time-based trigger
-	triggered atomic.Bool
-}
-
-func newRekeyState(reneg time.Duration, clock func() time.Time) *rekeyState {
-	if clock == nil {
-		clock = time.Now
-	}
-	return &rekeyState{startTime: clock(), reneg: reneg}
-}
-
-// Check reports whether a rekey condition has been reached. Once true, it
-// stays true (the atomic flag latches).
-func (r *rekeyState) Check(slot *data.Slot, now time.Time) bool {
-	if r.triggered.Load() {
-		return true
-	}
-	if r.reneg > 0 && now.Sub(r.startTime) >= r.reneg {
-		r.triggered.Store(true)
-		return true
-	}
-	if slot != nil && slot.SendPID() >= data.PacketIDRekeyThreshold {
-		r.triggered.Store(true)
-		return true
-	}
-	return false
-}
-
-// Trigger forces the rekey flag to true.
-func (r *rekeyState) Trigger() { r.triggered.Store(true) }
-
-// Reset clears the trigger so the watchdog can wait for the next interval.
-// Called after a successful rekey.
-func (r *rekeyState) Reset(now time.Time) {
-	r.triggered.Store(false)
-	r.startTime = now
-}
-
-// rekeyWatch fires PerformSoftReset when a rekey condition is reached. If
-// the rekey fails, the session is closed.
-func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
+// rekeyWatch attempts a scheduled soft reset when the current key is due.
+// Another exchange in progress is benign; only an installed key advances the
+// schedule, regardless of which caller installed it.
+func (s *Session) rekeyWatch(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if !state.Check(s.slots.Active(), time.Now()) {
+		case now := <-ticker.C:
+			err := s.rekeyMgr.performSoftReset(ctx, now)
+			switch {
+			case ctx.Err() != nil || s.closed.Load() || errors.Is(err, ErrClosed):
+				return
+			case err == nil || errors.Is(err, ErrRekeyInProgress):
 				continue
-			}
-			rekeyCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			err := s.rekeyMgr.PerformSoftReset(rekeyCtx)
-			cancel()
-			if err != nil {
+			default:
 				s.log.Error("auto-rekey failed, closing session", "err", err)
-				// Record a RestartError so CloseErr() is non-nil and
-				// AutoReconnect (Client.sessionWatcher / maybeReconnect,
-				// which key off *RestartError) re-dials — matching every
-				// other watchdog close path. Without this a failed
-				// scheduled rekey would be a silent death with no recovery.
 				s.setCloseErr(&RestartError{Reason: "auto-rekey failed: " + err.Error()})
-				_ = s.Close()
+				s.closeAsync("auto-rekey failed")
 				return
 			}
-			state.Reset(time.Now())
 		}
 	}
 }
@@ -105,6 +58,7 @@ type rekeyManager struct {
 	s                *Session
 	mu               sync.Mutex
 	inProgress       bool
+	keyInstalledAt   time.Time // guarded by mu; tracks the active key's age
 	transitionWindow time.Duration
 }
 
@@ -112,18 +66,23 @@ func newRekeyManager(s *Session, transitionWindow time.Duration) *rekeyManager {
 	if transitionWindow <= 0 {
 		transitionWindow = 60 * time.Second
 	}
-	return &rekeyManager{s: s, transitionWindow: transitionWindow}
+	return &rekeyManager{s: s, keyInstalledAt: time.Now(), transitionWindow: transitionWindow}
 }
 
 // PerformSoftReset executes a single soft-reset rekey cycle: creates a new
-// reliable.Layer for the next key-id, runs P_CONTROL_SOFT_RESET_V1 + a fresh
-// TLS handshake + KEY_METHOD 2 + TLS-EKM, installs the new data slot, and
-// schedules retirement of the old slot/layer after the transition window.
-//
-// Both client- and server-initiated rekeys converge on the same shared
-// secret since both sides drive the same TLS handshake and EKM export.
+// reliable.Layer for the next key-id, runs P_CONTROL_SOFT_RESET_V1, exchanges
+// KEY_METHOD 2 over fresh TLS, installs new keys, and schedules retirement of
+// the old slot and layer. ctx covers the exchange until the new key is ready
+// to be installed. Both sides use the session's negotiated key derivation.
 // PUSH_REPLY is NOT re-sent — pushed options remain session-scoped.
 func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
+	return m.performSoftReset(ctx, time.Time{})
+}
+
+// A nonzero scheduledAt reserves an exchange only if the active key is due.
+// Check and reserve under the same lock, so a concurrent success cannot make
+// the watchdog start a second exchange based on the previous key's age.
+func (m *rekeyManager) performSoftReset(ctx context.Context, scheduledAt time.Time) (rekeyErr error) {
 	// Reject on already-closing sessions before doing any work. Without this
 	// check, an externally-triggered rekey (Client.Rekey / Write-driven
 	// forced rekey) that races with Close could lose the new layer's pumps
@@ -138,13 +97,30 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		m.mu.Unlock()
 		return ErrRekeyInProgress
 	}
+	if !scheduledAt.IsZero() && !m.rekeyDue(scheduledAt) {
+		m.mu.Unlock()
+		return nil
+	}
 	m.inProgress = true
 	m.mu.Unlock()
+	var installedAt time.Time
 	defer func() {
 		m.mu.Lock()
+		if !installedAt.IsZero() {
+			m.keyInstalledAt = installedAt
+		}
 		m.inProgress = false
 		m.mu.Unlock()
 	}()
+
+	if !scheduledAt.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	s := m.s
 	oldKID := s.slots.ActiveKID()
@@ -168,13 +144,29 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		// write/tick goroutines don't leak.
 		_ = displaced.Close()
 	}
-	s.startLayerPumps(newLayer)
+	if !s.startLayerPumps(newLayer) {
+		// Shutdown may already have retired the layers it knew about.
+		s.retireLayerIf(newKID, newLayer)
+		return ErrClosed
+	}
+
+	// TLS.HandshakeContext does not cover the subsequent KM2 I/O. Close
+	// only the pending layer on cancellation, leaving the old key usable.
+	stopCancel := context.AfterFunc(ctx, func() { _ = newLayer.Close() })
+	defer func() {
+		stopCancel()
+		if rekeyErr != nil {
+			s.retireLayerIf(newKID, newLayer)
+			if err := ctx.Err(); err != nil {
+				rekeyErr = err
+			}
+		}
+	}()
 
 	// 2. Send the initial packet on the new layer: P_CONTROL_SOFT_RESET_V1.
 	// This carries msg_pid 0 of the new reliable channel and signals the
 	// server to start its own rekey handshake.
 	if err := newLayer.SendHardReset(proto.PControlSoftResetV1); err != nil {
-		s.retireLayer(newKID)
 		return fmt.Errorf("rekey: send soft reset: %w", err)
 	}
 
@@ -182,7 +174,6 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	newAdapter := reliable.NewAdapter(newLayer, s.transport.LocalAddr(), s.transport.RemoteAddr())
 	newTLS := control.NewTLSClient(newAdapter, s.tlsConfig)
 	if err := newTLS.HandshakeContext(ctx); err != nil {
-		s.retireLayer(newKID)
 		return fmt.Errorf("rekey: TLS handshake: %w", err)
 	}
 
@@ -190,28 +181,20 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	// the previously pushed options.
 	clientKM, err := buildRekeyClientKM(s)
 	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
 		return err
 	}
+	defer clear(clientKM.PreMaster[:])
 	cmBytes, err := proto.MarshalKeyMethod2(clientKM)
 	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
 		return fmt.Errorf("rekey: marshal KEY_METHOD 2: %w", err)
 	}
-	if _, err := newTLS.Write(cmBytes); err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
+	_, err = newTLS.Write(cmBytes)
+	clear(cmBytes)
+	if err != nil {
 		return fmt.Errorf("rekey: write KEY_METHOD 2: %w", err)
 	}
-	// Keep pre_master until PRF derivation; erase the transmitted copy now.
-	defer clear(clientKM.PreMaster[:])
-	clear(cmBytes)
 	serverKM, err := control.ReadKeyMethod2(newTLS, true, false)
 	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
 		return fmt.Errorf("rekey: read server KEY_METHOD 2: %w", err)
 	}
 
@@ -220,15 +203,11 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	remoteSID, _ := newLayer.RemoteSessionID()
 	mat, err := control.DeriveNegotiatedKeys(cs, s.pushReply.Raw, &clientKM, &serverKM, s.localSID, remoteSID)
 	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
 		return fmt.Errorf("rekey: key derivation: %w", err)
 	}
 	defer clear(mat[:])
 	keyLen, err := control.AEADKeyLen(s.cipher)
 	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
 		return err
 	}
 
@@ -243,9 +222,18 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		RecvIV:  [data.ImplicitIVLen]byte(mat[192 : 192+data.ImplicitIVLen]),
 	})
 	if err != nil {
-		_ = newTLS.Close()
-		s.retireLayer(newKID)
 		return fmt.Errorf("rekey: build slot: %w", err)
+	}
+
+	// From this point the session owns the new layer, not the caller's ctx.
+	// If the callback already started, ctx.Err is non-nil and we must not
+	// install the layer it is closing.
+	stopCancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		return ErrClosed
 	}
 
 	// 7. Atomic switch — new slot becomes active outbound, and the new TLS
@@ -253,6 +241,7 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	// (RESTART, INFO, EXIT). installTLSConn closes the previous conn which
 	// shuts down its reader goroutine.
 	s.slots.Install(newSlot, true)
+	installedAt = time.Now()
 	s.installTLSConn(newTLS)
 	s.log.Info("rekey complete, switched outbound", "kid", newKID)
 
@@ -273,6 +262,16 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 	return nil
 }
 
+// rekeyDue reports whether the active key has reached either limit. Caller
+// holds m.mu, so the slot and its installation time belong to the same key.
+func (m *rekeyManager) rekeyDue(now time.Time) bool {
+	if reneg := m.s.cfg.Reneg; reneg > 0 && now.Sub(m.keyInstalledAt) >= reneg {
+		return true
+	}
+	slot := m.s.slots.Active()
+	return slot != nil && slot.SendPID() >= data.PacketIDRekeyThreshold
+}
+
 func (m *rekeyManager) retireAfter(kid uint8, slot *data.Slot, layer *reliable.Layer) {
 	timer := time.NewTimer(m.transitionWindow)
 	defer timer.Stop()
@@ -285,15 +284,8 @@ func (m *rekeyManager) retireAfter(kid uint8, slot *data.Slot, layer *reliable.L
 	m.s.retireLayerIf(kid, layer)
 }
 
-// retireLayer closes and removes a layer (no-op if absent).
-func (s *Session) retireLayer(kid uint8) {
-	if l := s.layers.Retire(kid); l != nil {
-		_ = l.Close()
-	}
-}
-
 // retireLayerIf closes and removes a layer only if the current holder is still
-// the expected object (no-op otherwise). Used by the transition-window timer.
+// the expected object (no-op otherwise).
 func (s *Session) retireLayerIf(kid uint8, want *reliable.Layer) {
 	if l := s.layers.RetireIf(kid, want); l != nil {
 		_ = l.Close()

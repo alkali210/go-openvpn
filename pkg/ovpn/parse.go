@@ -106,6 +106,10 @@ type ParseOptions struct {
 	// containing the source file when ParseFile is used; "." otherwise.
 	BaseDir string
 
+	// InlineOnly disallows profile directives that load files from disk.
+	// Inline blocks and caller-supplied credentials are still accepted.
+	InlineOnly bool
+
 	// Username / Password populate Config.Username/Password when the file
 	// declares `auth-user-pass`. Optional — caller can also set them on
 	// the returned Config after parsing.
@@ -280,24 +284,33 @@ func (s *parseState) run(r io.Reader) error {
 	return nil
 }
 
-// stripComment removes anything after the first unquoted # or ; that starts
-// a comment. OpenVPN treats both `;` and `#` as comment leaders.
+// stripComment removes the first unquoted, unescaped # or ; and the rest
+// of the line. It recognizes the same quoting and escaping as tokenize.
 func stripComment(s string) string {
-	inQuote := false
+	inDouble, inSingle := false, false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c == '"' {
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote {
-			continue
-		}
-		if c == '#' || c == ';' {
+		switch {
+		case c == '\\' && !inSingle && i+1 < len(s) && isEscapable(s[i+1]):
+			i++
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+		case !inDouble && !inSingle && (c == '#' || c == ';'):
 			return s[:i]
 		}
 	}
 	return s
+}
+
+func isEscapable(c byte) bool {
+	switch c {
+	case '\\', '\'', '"', ' ', '\t', '#', ';':
+		return true
+	default:
+		return false
+	}
 }
 
 // openTag matches `<name>` at the start of a line. Returns the bare tag
@@ -349,9 +362,8 @@ func readInlineBlock(sc *bufio.Scanner, name string, startLine int) ([]byte, int
 
 // tokenize splits a line into whitespace-separated tokens, mirroring OpenVPN's
 // options.c::parse_line: double quotes, single quotes, and backslash escaping.
-// Inside single quotes backslash is literal; elsewhere it escapes the next
-// byte. Empty quoted strings ("" or ”) produce an empty token, matching
-// OpenVPN (a quoted empty arg is a real, distinct argument).
+// Outside single quotes a backslash escapes only a syntactically significant
+// byte; otherwise it is literal. Empty quoted strings produce an empty token.
 func tokenize(s string) ([]string, error) {
 	var out []string
 	var cur strings.Builder
@@ -361,12 +373,8 @@ func tokenize(s string) ([]string, error) {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case c == '\\' && !inSingle:
-			// Backslash escapes the next byte outside single quotes.
+		case c == '\\' && !inSingle && i+1 < len(s) && isEscapable(s[i+1]):
 			i++
-			if i >= len(s) {
-				return nil, errors.New("trailing backslash escape")
-			}
 			cur.WriteByte(s[i])
 			started = true
 		case c == '"' && !inSingle:
@@ -682,7 +690,10 @@ func (s *parseState) setVerifyName(args []string) error {
 
 // readAuthFile reads a 2-line username/password file.
 func (s *parseState) readAuthFile(rel string) error {
-	path := s.resolvePath(rel)
+	path, err := s.externalPath(rel)
+	if err != nil {
+		return fmt.Errorf("auth-user-pass: %w", err)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("auth-user-pass: %w", err)
@@ -716,7 +727,7 @@ func (s *parseState) loadCAFile(args []string) error {
 	if len(args) != 1 {
 		return errors.New("ca: expected one argument (file path)")
 	}
-	b, err := os.ReadFile(s.resolvePath(args[0]))
+	b, err := s.readExternalFile(args[0])
 	if err != nil {
 		return fmt.Errorf("ca: %w", err)
 	}
@@ -728,7 +739,7 @@ func (s *parseState) loadCertFile(args []string) error {
 	if len(args) != 1 {
 		return errors.New("cert: expected one argument (file path)")
 	}
-	b, err := os.ReadFile(s.resolvePath(args[0]))
+	b, err := s.readExternalFile(args[0])
 	if err != nil {
 		return fmt.Errorf("cert: %w", err)
 	}
@@ -740,7 +751,7 @@ func (s *parseState) loadKeyFile(args []string) error {
 	if len(args) != 1 {
 		return errors.New("key: expected one argument (file path)")
 	}
-	b, err := os.ReadFile(s.resolvePath(args[0]))
+	b, err := s.readExternalFile(args[0])
 	if err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
@@ -752,7 +763,7 @@ func (s *parseState) loadTLSCryptFile(args []string, v2 bool) error {
 	if len(args) < 1 {
 		return errors.New("tls-crypt: expected one argument (file path)")
 	}
-	b, err := os.ReadFile(s.resolvePath(args[0]))
+	b, err := s.readExternalFile(args[0])
 	if err != nil {
 		return fmt.Errorf("tls-crypt: %w", err)
 	}
@@ -774,7 +785,7 @@ func (s *parseState) loadTLSAuthFile(args []string) error {
 	if len(args) < 1 {
 		return errors.New("tls-auth: expected a file path (and optional key-direction)")
 	}
-	b, err := os.ReadFile(s.resolvePath(args[0]))
+	b, err := s.readExternalFile(args[0])
 	if err != nil {
 		return fmt.Errorf("tls-auth: %w", err)
 	}
@@ -847,11 +858,22 @@ func (s *parseState) setScramble(args []string) error {
 	return nil
 }
 
-func (s *parseState) resolvePath(p string) string {
-	if filepath.IsAbs(p) {
-		return p
+func (s *parseState) readExternalFile(name string) ([]byte, error) {
+	path, err := s.externalPath(name)
+	if err != nil {
+		return nil, err
 	}
-	return filepath.Join(s.opt.BaseDir, p)
+	return os.ReadFile(path)
+}
+
+func (s *parseState) externalPath(name string) (string, error) {
+	if s.opt.InlineOnly {
+		return "", errors.New("external file references are disabled in inline-only mode")
+	}
+	if filepath.IsAbs(name) {
+		return name, nil
+	}
+	return filepath.Join(s.opt.BaseDir, name), nil
 }
 
 // finalize turns the accumulated state into an openvpn.Config + metadata.
