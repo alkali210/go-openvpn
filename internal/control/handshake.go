@@ -73,7 +73,7 @@ type Result struct {
 //
 // On success the returned TLSConn is open and ready for soft-reset
 // renegotiation later in the session's lifetime; the caller owns its Close.
-func Run(ctx context.Context, layer *reliable.Layer, localAddr, remoteAddr net.Addr, cfg Config) (*Result, error) {
+func Run(ctx context.Context, layer *reliable.Layer, localAddr, remoteAddr net.Addr, cfg Config) (_ *Result, runErr error) {
 	if cfg.TLSConfig == nil {
 		return nil, errors.New("control: TLSConfig required")
 	}
@@ -97,6 +97,16 @@ func Run(ctx context.Context, layer *reliable.Layer, localAddr, remoteAddr net.A
 			Err:   err,
 		})
 	}
+
+	// HandshakeContext only covers TLS, not the following KM2 and PUSH
+	// reads and writes. Closing the layer wakes both readers and writers.
+	stop := context.AfterFunc(ctx, func() { _ = layer.Close() })
+	defer func() {
+		stop()
+		if err := ctx.Err(); runErr != nil && err != nil {
+			runErr = err
+		}
+	}()
 
 	// 1. Send P_CONTROL_HARD_RESET_CLIENT_V2/V3.
 	emit(trace.StageHardReset, nil)
@@ -213,6 +223,12 @@ func Run(ctx context.Context, layer *reliable.Layer, localAddr, remoteAddr net.A
 	remoteSID, _ := layer.RemoteSessionID()
 	keys, err := DeriveNegotiatedKeys(cs, pushReply.Raw, &clientKM, &serverKM, layer.LocalSessionID(), remoteSID)
 	if err != nil {
+		emit(trace.StageDataKeys, err)
+		return nil, err
+	}
+	// The established session owns the layer independently of the dial context.
+	stop()
+	if err := ctx.Err(); err != nil {
 		emit(trace.StageDataKeys, err)
 		return nil, err
 	}

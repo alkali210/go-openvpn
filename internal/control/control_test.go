@@ -123,7 +123,7 @@ func TestRunFullHandshake(t *testing.T) {
 	var serverEKM [256]byte
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		serverErr = runServerSim(ctx, serverLayer, sTr, cert, pushReply, &serverEKM)
+		serverErr = runServerSim(ctx, serverLayer, sTr, cert, pushReply, &serverEKM, nil)
 	})
 
 	cfg := control.Config{
@@ -214,7 +214,7 @@ func TestRunEmitsTracerEvents(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_ = runServerSim(ctx, serverLayer, sTr, cert, pushReply, nil)
+		_ = runServerSim(ctx, serverLayer, sTr, cert, pushReply, nil, nil)
 	})
 
 	tracer := &recordingTracer{}
@@ -288,7 +288,7 @@ func TestRunRejectsAuthFailed(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_ = runServerSim(ctx, serverLayer, sTr, cert, "AUTH_FAILED,bad credentials", nil)
+		_ = runServerSim(ctx, serverLayer, sTr, cert, "AUTH_FAILED,bad credentials", nil, nil)
 	})
 
 	cfg := control.Config{
@@ -303,12 +303,79 @@ func TestRunRejectsAuthFailed(t *testing.T) {
 	wg.Wait()
 }
 
+func TestRunStopsWhileWaitingForPushContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"cancel", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, stopPumps := context.WithCancel(t.Context())
+			defer stopPumps()
+			var staticKey [tlscrypt.StaticKeyLen]byte
+			if _, err := rand.Read(staticKey[:]); err != nil {
+				t.Fatal(err)
+			}
+			clientWrap, _ := tlscrypt.New(staticKey, tlscrypt.DirectionInverse)
+			serverWrap, _ := tlscrypt.New(staticKey, tlscrypt.DirectionNormal)
+			cTr, sTr := transport.MemoryPair()
+			clientLayer := reliable.New(reliable.Config{LocalSessionID: 1})
+			serverLayer := reliable.New(reliable.Config{LocalSessionID: 2})
+			defer clientLayer.Close()
+			defer serverLayer.Close()
+			(&pumper{layer: clientLayer, tr: cTr, wrap: clientWrap}).run(ctx, t)
+			(&pumper{layer: serverLayer, tr: sTr, wrap: serverWrap}).run(ctx, t)
+
+			cert, pool := genSelfSignedCert(t)
+			fragmentSent := make(chan struct{})
+			serverErr := make(chan error, 1)
+			go func() {
+				serverErr <- runServerSim(ctx, serverLayer, sTr, cert, "PUSH_REPLY,cipher AES-256-GCM,push-continuation 2", nil, func() {
+					close(fragmentSent)
+					<-ctx.Done() // Keep the peer open without sending the last fragment.
+				})
+			}()
+
+			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				_, err := control.Run(dialCtx, clientLayer, cTr.LocalAddr(), cTr.RemoteAddr(), control.Config{
+					TLSConfig: &tls.Config{ServerName: "localhost", RootCAs: pool, MinVersion: tls.VersionTLS12},
+				})
+				result <- err
+			}()
+			select {
+			case <-fragmentSent:
+			case err := <-serverErr:
+				t.Fatalf("server did not send the first fragment: %v", err)
+			case <-dialCtx.Done():
+				t.Fatal("did not reach PUSH_REPLY")
+			}
+			if tc.want == context.Canceled {
+				cancel()
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("Run returned %v, want %v", err, tc.want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("Run did not stop with the peer still open")
+			}
+		})
+	}
+}
+
 // --- Helpers ---
 
 // runServerSim implements just enough of the OpenVPN server protocol to drive
 // our client through a full handshake. It writes pushReply (raw, NUL is
-// appended internally) and stores the server-side EKM in eOut if non-nil.
-func runServerSim(ctx context.Context, layer *reliable.Layer, tr transport.PacketConn, cert tls.Certificate, pushReply string, eOut *[256]byte) error {
+// appended internally), then optionally waits before finishing.
+func runServerSim(ctx context.Context, layer *reliable.Layer, tr transport.PacketConn, cert tls.Certificate, pushReply string, eOut *[256]byte, afterReply func()) error {
 	if err := layer.SendHardReset(proto.PControlHardResetServerV2); err != nil {
 		return err
 	}
@@ -361,6 +428,9 @@ func runServerSim(ctx context.Context, layer *reliable.Layer, tr transport.Packe
 	}
 	if err := control.WriteControlMessage(tlsConn, pushReply); err != nil {
 		return err
+	}
+	if afterReply != nil {
+		afterReply()
 	}
 
 	if eOut != nil {

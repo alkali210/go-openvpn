@@ -82,11 +82,13 @@ func TestDialWithTransportNoNetworkHint(t *testing.T) {
 	}()
 
 	// Network and RemoteAddr deliberately left empty.
-	sess, err := session.DialWithTransport(ctx, session.Config{
+	handshakeCtx, cancelHandshake := context.WithCancel(ctx)
+	sess, err := session.DialWithTransport(handshakeCtx, session.Config{
 		TLSConfig:  &tls.Config{ServerName: "localhost", RootCAs: pool, MinVersion: tls.VersionTLS13},
 		TLSCryptV1: staticKey[:],
 		Ciphers:    []string{"AES-256-GCM"},
 	}, cTr)
+	cancelHandshake()
 	if err != nil {
 		t.Fatalf("DialWithTransport with empty Network/RemoteAddr: %v", err)
 	}

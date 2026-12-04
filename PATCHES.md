@@ -51,6 +51,9 @@ Production delta:
     PUSH_REPLY/PUSH_UPDATE and loss of the active control stream close the
     session, forcing authorization revocation before a fresh full handshake.
     Old TLS readers closed during rekey are excluded from this restart rule.
+12. Apply the handshake context to KEY_METHOD 2 and PUSH I/O as well as TLS.
+    Cancellation and deadlines tear down an incomplete control connection,
+    including when the peer leaves a PUSH continuation unfinished.
 
 `raw_push_test.go` verifies that an unknown `app` option survives the internal
 parser, public conversion and reconnect callback dispatch. Additional tests
