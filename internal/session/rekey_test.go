@@ -3,10 +3,16 @@
 package session
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/n0madic/go-openvpn/internal/data"
+	"github.com/n0madic/go-openvpn/internal/transport"
+	"github.com/n0madic/go-openvpn/internal/workers"
 )
 
 func TestRekeyState_TimeTrigger(t *testing.T) {
@@ -82,5 +88,50 @@ func TestRekeyState_ManualTrigger(t *testing.T) {
 	r.Trigger()
 	if !r.Check(nil, time.Now()) {
 		t.Fatal("expected trigger after manual Trigger")
+	}
+}
+
+func TestClassifyAutoRekey(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		err      error
+		shutdown bool
+		want     autoRekeyOutcome
+	}{
+		{"success", nil, false, autoRekeyResetTimer},
+		{"concurrent", fmt.Errorf("soft reset: %w", ErrRekeyInProgress), false, autoRekeyResetTimer},
+		{"closed", ErrClosed, false, autoRekeyShutdown},
+		{"cancelled on shutdown", context.Canceled, true, autoRekeyShutdown},
+		{"concurrent on shutdown", ErrRekeyInProgress, true, autoRekeyShutdown},
+		{"live handshake timeout", context.DeadlineExceeded, false, autoRekeyFailed},
+	} {
+		if got := classifyAutoRekey(tc.err, tc.shutdown); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSoftResetRetiresLayerAfterWorkersShutdown(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.DiscardHandler)
+	client, server := transport.MemoryPair()
+	defer func() { _ = client.Close(); _ = server.Close() }()
+	mgr := workers.NewManager(context.Background(), log)
+	mgr.Shutdown()
+	s := &Session{
+		workers:   mgr,
+		log:       log,
+		transport: client,
+		layers:    newLayerTable(),
+		slots:     newSlotTable(),
+	}
+	// Model shutdown winning after PerformSoftReset's initial closed check.
+	err := newRekeyManager(s, 0).PerformSoftReset(mgr.Context())
+	if !errors.Is(err, ErrClosed) {
+		t.Errorf("soft reset returned %v, want %v", err, ErrClosed)
+	}
+	if layer := s.layers.Get(nextKeyID(s.slots.ActiveKID())); layer != nil {
+		t.Error("soft reset left a layer installed without workers")
 	}
 }

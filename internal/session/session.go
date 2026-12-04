@@ -1250,11 +1250,9 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 			if kid == nextKeyID(active) {
 				s.log.Info("server-initiated rekey detected, kicking off our side",
 					"server_kid", kid, "active_kid", active)
-				// Run under s.workers so shutdown() (which Shutdowns workers
-				// BEFORE its retire-all-layers loop) waits for this to finish:
-				// otherwise a Close racing between PerformSoftReset's closed
-				// check and its layers.Install could leave the new layer never
-				// retired. If Go returns false, shutdown already began — skip.
+				// Use the session's worker context so shutdown cancels rekey.
+				// PerformSoftReset retires its own layer if shutdown has
+				// already closed worker registration.
 				started := s.workers.Go("serverRekey", func(ctx context.Context) {
 					rkCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 					defer cancel()
@@ -1325,11 +1323,13 @@ func (s *Session) handleControlIn(pkt []byte, opcode proto.Opcode, kid uint8) {
 
 // startLayerPumps spawns the writer and ticker goroutines for one
 // reliable.Layer. They exit when the layer's Outbound chan closes (i.e.
-// when the layer is Close()d).
-func (s *Session) startLayerPumps(layer *reliable.Layer) {
+// when the layer is closed). A false result means shutdown rejected at
+// least one worker and the caller must retire the layer.
+func (s *Session) startLayerPumps(layer *reliable.Layer) bool {
 	kid := layer.KeyID()
-	s.workers.Go(fmt.Sprintf("writeLoop[kid=%d]", kid), func(context.Context) { s.writeLoop(layer) })
-	s.workers.Go(fmt.Sprintf("tickLoop[kid=%d]", kid), func(context.Context) { s.tickLoop(layer) })
+	writer := s.workers.Go(fmt.Sprintf("writeLoop[kid=%d]", kid), func(context.Context) { s.writeLoop(layer) })
+	ticker := s.workers.Go(fmt.Sprintf("tickLoop[kid=%d]", kid), func(context.Context) { s.tickLoop(layer) })
+	return writer && ticker
 }
 
 func (s *Session) writeLoop(layer *reliable.Layer) {

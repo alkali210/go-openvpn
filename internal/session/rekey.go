@@ -68,8 +68,29 @@ func (r *rekeyState) Reset(now time.Time) {
 	r.startTime = now
 }
 
-// rekeyWatch fires PerformSoftReset when a rekey condition is reached. If
-// the rekey fails, the session is closed.
+type autoRekeyOutcome uint8
+
+const (
+	autoRekeyResetTimer autoRekeyOutcome = iota
+	autoRekeyShutdown
+	autoRekeyFailed
+)
+
+func classifyAutoRekey(err error, shuttingDown bool) autoRekeyOutcome {
+	switch {
+	case shuttingDown || errors.Is(err, ErrClosed):
+		return autoRekeyShutdown
+	case err == nil || errors.Is(err, ErrRekeyInProgress):
+		// A concurrent rekey owns the key install. The packet-ID check
+		// still guards the current key if that exchange fails.
+		return autoRekeyResetTimer
+	default:
+		return autoRekeyFailed
+	}
+}
+
+// rekeyWatch fires PerformSoftReset when a rekey condition is reached.
+// Only a genuine failure on a live session requests a restart.
 func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -84,18 +105,17 @@ func (s *Session) rekeyWatch(ctx context.Context, state *rekeyState) {
 			rekeyCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			err := s.rekeyMgr.PerformSoftReset(rekeyCtx)
 			cancel()
-			if err != nil {
+			switch classifyAutoRekey(err, ctx.Err() != nil || s.closed.Load()) {
+			case autoRekeyResetTimer:
+				state.Reset(time.Now())
+			case autoRekeyShutdown:
+				return
+			case autoRekeyFailed:
 				s.log.Error("auto-rekey failed, closing session", "err", err)
-				// Record a RestartError so CloseErr() is non-nil and
-				// AutoReconnect (Client.sessionWatcher / maybeReconnect,
-				// which key off *RestartError) re-dials — matching every
-				// other watchdog close path. Without this a failed
-				// scheduled rekey would be a silent death with no recovery.
 				s.setCloseErr(&RestartError{Reason: "auto-rekey failed: " + err.Error()})
-				_ = s.Close()
+				s.closeAsync("auto-rekey failed")
 				return
 			}
-			state.Reset(time.Now())
 		}
 	}
 }
@@ -168,7 +188,11 @@ func (m *rekeyManager) PerformSoftReset(ctx context.Context) error {
 		// write/tick goroutines don't leak.
 		_ = displaced.Close()
 	}
-	s.startLayerPumps(newLayer)
+	if !s.startLayerPumps(newLayer) {
+		// Shutdown may already have retired the layers it knew about.
+		s.retireLayerIf(newKID, newLayer)
+		return ErrClosed
+	}
 
 	// 2. Send the initial packet on the new layer: P_CONTROL_SOFT_RESET_V1.
 	// This carries msg_pid 0 of the new reliable channel and signals the

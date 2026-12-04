@@ -609,3 +609,38 @@ func waitFor(t *testing.T, timeout time.Duration, predicate func() bool) {
 	}
 	t.Fatalf("waitFor: condition not met within %v", timeout)
 }
+
+func TestRxWindowRejectsFarFuture(t *testing.T) {
+	t.Parallel()
+	l := New(Config{LocalSessionID: 1})
+	defer func() { _ = l.Close() }()
+
+	send := func(pid uint32, body string) {
+		t.Helper()
+		if err := l.HandleInbound(InPacket{
+			Opcode:    proto.PControlV1,
+			SessionID: 0xAABB,
+			Payload:   proto.ControlPayload{MessagePID: pid, Body: []byte(body)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(MaxRxBuffer, "first out-of-window packet")
+	for i := range uint32(2 * MaxRxBuffer) {
+		send(1_000_000+i, "distant packet")
+	}
+	l.mu.Lock()
+	ackCount := len(l.pendingAckSet)
+	l.mu.Unlock()
+	if ackCount != 0 {
+		t.Errorf("acknowledged %d out-of-window packets", ackCount)
+	}
+
+	send(1, "second")
+	send(0, "first")
+	l.CloseRead(nil)
+	got, err := io.ReadAll(l)
+	if err != nil || string(got) != "firstsecond" {
+		t.Fatalf("reordered control stream: got %q, %v; want %q", got, err, "firstsecond")
+	}
+}
