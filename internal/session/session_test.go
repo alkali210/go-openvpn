@@ -998,7 +998,7 @@ func TestRekeyMultipleCycles(t *testing.T) {
 
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, t)
+		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, nil, t)
 	}()
 
 	sess, err := session.DialWithTransport(ctx, session.Config{
@@ -1058,7 +1058,7 @@ func TestRekeySoftReset(t *testing.T) {
 
 	srvDone := make(chan error, 1)
 	go func() {
-		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, t)
+		srvDone <- runRekeyAwareServer(ctx, sTr, serverWrap, cert, peerID, cipher, nil, t)
 	}()
 
 	sess, err := session.DialWithTransport(ctx, session.Config{
@@ -1102,6 +1102,88 @@ func TestRekeySoftReset(t *testing.T) {
 	}
 }
 
+func TestRekeyAbortsDuringKeyMethod2(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"cancel", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stop()
+			var key [tlscrypt.StaticKeyLen]byte
+			rand.Read(key[:])
+			wrap, _ := tlscrypt.New(key, tlscrypt.DirectionNormal)
+			client, server := transport.MemoryPair()
+			cert, pool := genSelfSignedCert(t)
+			partialReply := make(chan struct{})
+			go func() {
+				_ = runRekeyAwareServer(ctx, server, wrap, cert, 11, "AES-256-GCM",
+					func(conn *tls.Conn, km []byte) error {
+						// Send a partial KM2 after TLS and the client's KM2
+						// have completed, then leave the new stream open.
+						if _, err := conn.Write(km[:8]); err != nil {
+							return err
+						}
+						close(partialReply)
+						<-ctx.Done()
+						return ctx.Err()
+					}, t)
+			}()
+			sess, err := session.DialWithTransport(ctx, session.Config{
+				Network:    "memory",
+				RemoteAddr: "memB",
+				TLSConfig:  &tls.Config{ServerName: "localhost", RootCAs: pool},
+				TLSCryptV1: key[:],
+				Ciphers:    []string{"AES-256-GCM"},
+			}, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = sess.Close() }()
+
+			var rkCtx context.Context
+			var cancel context.CancelFunc
+			if tc.want == context.DeadlineExceeded {
+				rkCtx, cancel = context.WithTimeout(ctx, 3*time.Second)
+			} else {
+				rkCtx, cancel = context.WithCancel(ctx)
+			}
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- sess.Rekey(rkCtx) }()
+			select {
+			case <-partialReply:
+			case err := <-done:
+				t.Fatalf("rekey ended before receiving the partial KM2: %v", err)
+			case <-ctx.Done():
+				t.Fatal("server did not reach the rekey KM2 exchange")
+			}
+			if tc.want == context.Canceled {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("rekey returned %v, want %v", err, tc.want)
+				}
+			case <-ctx.Done():
+				t.Fatal("rekey did not return after its context expired")
+			}
+
+			echoCheck(t, sess, []byte("old data key still works"))
+			retryCtx, cancelRetry := context.WithCancel(ctx)
+			cancelRetry()
+			if err := sess.Rekey(retryCtx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("next rekey was not independently cancellable: %v", err)
+			}
+		})
+	}
+}
+
 func echoCheck(t *testing.T, sess *session.Session, payload []byte) {
 	t.Helper()
 	if _, err := sess.Write(payload); err != nil {
@@ -1132,6 +1214,7 @@ func runRekeyAwareServer(
 	cert tls.Certificate,
 	peerID uint32,
 	cipher string,
+	writeRekeyReply func(*tls.Conn, []byte) error,
 	t *testing.T,
 ) error {
 	t.Helper()
@@ -1244,7 +1327,11 @@ func runRekeyAwareServer(
 		rand.Read(serverKM.Random1[:])
 		rand.Read(serverKM.Random2[:])
 		skBytes, _ := proto.MarshalKeyMethod2(serverKM)
-		if _, err := tlsConn.Write(skBytes); err != nil {
+		if !initial && writeRekeyReply != nil {
+			if err := writeRekeyReply(tlsConn, skBytes); err != nil {
+				return err
+			}
+		} else if _, err := tlsConn.Write(skBytes); err != nil {
 			return err
 		}
 		if initial {
@@ -1338,7 +1425,10 @@ func runRekeyAwareServer(
 				// Spawn a server-side rekey handshake.
 				go func(l *reliable.Layer, k uint8) {
 					if err := runServerHandshake(l, k, false); err != nil {
-						t.Logf("server rekey handshake (kid=%d): %v", k, err)
+						_ = l.Close()
+						if ctx.Err() == nil {
+							t.Logf("server rekey handshake (kid=%d): %v", k, err)
+						}
 					}
 				}(newLayer, kid)
 				layer = newLayer

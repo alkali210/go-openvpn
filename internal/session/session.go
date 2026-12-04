@@ -401,14 +401,14 @@ func DialWithTransport(ctx context.Context, cfg Config, tr transport.PacketConn)
 	s.cipher = result.Cipher
 	s.peerID = result.PeerID
 
+	// Initialise rekey before starting the control reader or watchdog.
+	s.rekeyMgr = newRekeyManager(s, cfg.TransitionWindow)
+
 	// Stash the TLS conn for exit-notify on Close and start a reader that
 	// listens for post-handshake server messages (RESTART, INFO, EXIT).
 	s.installTLSConn(result.TLSConn)
 
-	// Rekey manager + watchdog.
-	s.rekeyMgr = newRekeyManager(s, cfg.TransitionWindow)
-	rstate := newRekeyState(cfg.Reneg, nil)
-	s.workers.Go("rekeyWatch", func(ctx context.Context) { s.rekeyWatch(ctx, rstate) })
+	s.workers.Go("rekeyWatch", s.rekeyWatch)
 
 	// Keepalive: emit OpenVPN PINGs at the negotiated interval so the peer
 	// (and any UDP NAT on the path) sees us as alive; close with a
